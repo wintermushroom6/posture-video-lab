@@ -62,7 +62,7 @@
 <div id="toast" class="toast" hidden></div>
 
 <dialog id="dlgSettings">
-  <form method="dialog">
+  <div class="settings-body">
     <h2>设置 Settings</h2>
     <label class="field">MediaPipe 资源来源 Source
       <select id="setSource">
@@ -73,22 +73,26 @@
     <label class="field">视频帧率（用于逐帧步进）FPS
       <input id="setFps" type="number" min="10" max="240" step="1">
     </label>
-    <label class="field">Gemini API Key（仅保存在本机 localStorage）
-      <input id="setKey" type="password" autocomplete="off" placeholder="AIza…">
-    </label>
+    <div class="field">
+      <label for="setKey">Gemini API Key（仅保存在本机 localStorage）</label>
+      <div class="key-wrap">
+        <input id="setKey" class="key-input masked" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" placeholder="AIza…">
+        <button type="button" id="btnToggleKey" class="key-toggle" aria-label="显示 API Key" aria-pressed="false">显示</button>
+      </div>
+    </div>
     <label class="field">Gemini 模型名称 Model
-      <input id="setModel" type="text" autocomplete="off" placeholder="gemini-flash-latest">
+      <input id="setModel" type="text" autocomplete="off" spellcheck="false" placeholder="gemini-flash-latest">
     </label>
     <div class="row">
-      <button value="cancel">取消</button>
-      <button id="btnSaveSettings" value="save" class="accent">保存</button>
+      <button type="button" id="btnCancelSettings">取消</button>
+      <button type="button" id="btnSaveSettings" class="accent">保存</button>
     </div>
     <div class="row" style="margin-top:8px">
       <button type="button" id="btnClearKey" class="danger">清除 API Key</button>
       <button type="button" id="btnClearAll" class="danger">清空全部记录</button>
     </div>
     <p class="muted small">本工具仅作体态观察参考，不构成医疗诊断。视频全程在本机处理，不会上传；仅在点击「AI 解读」时将定格图与角度数据发送至 Google Gemini API。</p>
-  </form>
+  </div>
 </dialog>
 
 <dialog id="dlgRecords">

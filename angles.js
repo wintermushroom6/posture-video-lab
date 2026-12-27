@@ -19,6 +19,15 @@ const VIS = 0.4;
 const deg = (r) => (r * 180) / Math.PI;
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, v: Math.min(a.v, b.v) });
 const toPx = (lm, w, h) => lm.map((q) => ({ x: q.x * w, y: q.y * h, v: q.visibility ?? 1 }));
+const vis = (...pts) => pts.every((q) => q && q.v > VIS);
+const cleanZero = (v, d = 1) => (Number.isFinite(v) && Math.abs(v) < 0.5 * 10 ** -d ? 0 : v);
+
+/** 安全百分比计算：分母过小或结果超出合理生理范围时返回 NaN，避免极端噪点污染统计 */
+function safePct(num, denom, minDenom, maxAbs = 150) {
+  if (!Number.isFinite(num) || !Number.isFinite(denom) || Math.abs(denom) < minDenom) return NaN;
+  const v = (num / denom) * 100;
+  return Number.isFinite(v) && Math.abs(v) <= maxAbs ? v : NaN;
+}
 
 /** 三点夹角 ∠ABC（度） */
 export function angle3(a, b, c) {
@@ -30,12 +39,17 @@ export function angle3(a, b, c) {
 const fromVertical = (upper, lower) => deg(Math.atan2(Math.abs(upper.x - lower.x), lower.y - upper.y));
 /** 两点连线与水平线夹角 0..90 */
 const tilt = (a, b) => deg(Math.atan2(Math.abs(a.y - b.y), Math.abs(a.x - b.x)));
+const safeTilt = (a, b, minSpan) => (vis(a, b) && Math.hypot(a.x - b.x, a.y - b.y) >= minSpan ? tilt(a, b) : NaN);
 const higher = (l, r) => (l.y < r.y ? '左高 L↑' : '右高 R↑');
+const tiltNote = (t, l, r) => (!Number.isFinite(t) ? '' : t < 0.2 ? '水平' : higher(l, r));
+const dirNote = (v, pos, neg, zero = '居中', eps = 0.5) => (!Number.isFinite(v) ? '' : Math.abs(v) < eps ? zero : (v > 0 ? pos : neg));
 
-const item = (key, zh, en, value, unit = '°', o = {}) => ({ key, zh, en, value, unit, digits: o.digits ?? 1, note: o.note || '', warn: !!o.warn });
+const item = (key, zh, en, value, unit = '°', o = {}) => ({ key, zh, en, value, unit, digits: o.digits ?? 1, note: o.note || '', warn: Number.isFinite(value) && !!o.warn });
 
 export function fmtItem(it) {
-  return Number.isFinite(it.value) ? `${it.value.toFixed(it.digits)}${it.unit}${it.note ? ' ' + it.note : ''}` : '—';
+  if (!Number.isFinite(it.value)) return '—';
+  const d = it.digits ?? 1;
+  return `${cleanZero(it.value, d).toFixed(d)}${it.unit}${it.note ? ' ' + it.note : ''}`;
 }
 
 function pickSide(p) {
@@ -60,72 +74,97 @@ export function analyze(mode, lm, w, h) {
     const s = pickSide(p); side = s.side;
     const ear = p[s.ear], sh = p[s.sh], hip = p[s.hip], kn = p[s.kn], an = p[s.an];
     const dir = Math.sign(p[0].x - ear.x) || 1; // 面朝方向（鼻在耳前）
-    const H = Math.max(1, an.y - ear.y);
-    const off = (q) => ((q.x - an.x) * dir / H) * 100;
-    const hf = deg(Math.atan2((ear.x - sh.x) * dir, sh.y - ear.y));
+    const H = an.y - ear.y;
+    const minH = Math.max(24, h * 0.12);
+    const off = (q) => (vis(q, ear, an) && H >= minH ? safePct((q.x - an.x) * dir, H, minH, 150) : NaN);
+    const hf = vis(ear, sh) && Math.hypot(ear.x - sh.x, ear.y - sh.y) >= 8
+      ? deg(Math.atan2((ear.x - sh.x) * dir, sh.y - ear.y))
+      : NaN;
+    const earOff = off(ear), shOff = off(sh), hipOff = off(hip), knOff = off(kn);
     items = [
       item('headFwd', '头前引角', 'Head Fwd', hf, '°', { warn: hf > 15 }),
-      item('cva', '颅椎角≈', 'CVA approx', 90 - hf, '°', { warn: 90 - hf < 50 }),
-      item('earOff', '耳偏移', 'Ear offset', off(ear), '%H', { warn: Math.abs(off(ear)) > 6 }),
-      item('shOff', '肩偏移', 'Shoulder offset', off(sh), '%H', { warn: Math.abs(off(sh)) > 5 }),
-      item('hipOff', '髋偏移', 'Hip offset', off(hip), '%H', { warn: Math.abs(off(hip)) > 5 }),
-      item('knOff', '膝偏移', 'Knee offset', off(kn), '%H', { warn: Math.abs(off(kn)) > 4 }),
+      item('cva', '颅椎角≈', 'CVA approx', Number.isFinite(hf) ? 90 - hf : NaN, '°', { warn: 90 - hf < 50 }),
+      item('earOff', '耳偏移', 'Ear offset', earOff, '%H', { warn: Math.abs(earOff) > 6 }),
+      item('shOff', '肩偏移', 'Shoulder offset', shOff, '%H', { warn: Math.abs(shOff) > 5 }),
+      item('hipOff', '髋偏移', 'Hip offset', hipOff, '%H', { warn: Math.abs(hipOff) > 5 }),
+      item('knOff', '膝偏移', 'Knee offset', knOff, '%H', { warn: Math.abs(knOff) > 4 }),
     ];
     hint = `观测侧 ${s.side}｜偏移以外踝铅垂线为基准，正值=前方 (+ anterior)，%H=占耳-踝高度百分比；颅椎角以肩峰近似 C7。`;
     L({ x: an.x, y: 0 }, an, C.ref, { dash: true });
     L(ear, sh, C.main); L(sh, hip, C.main); L(hip, kn, C.main); L(kn, an, C.main);
     for (const q of [ear, sh, hip, kn]) L(q, { x: an.x, y: q.y }, C.ref, { w: 1.5 });
     L(sh, { x: sh.x, y: ear.y - (sh.y - ear.y) * 0.3 }, C.ok, { dash: true, w: 2 });
-    T(ear, `头前引 Head ${hf.toFixed(1)}°`, hf > 15 ? C.warn : C.main);
-    T(sh, `肩 Sh ${off(sh).toFixed(1)}%`, C.ref);
-    T(hip, `髋 Hip ${off(hip).toFixed(1)}%`, C.ref);
-    T(kn, `膝 Knee ${off(kn).toFixed(1)}%`, C.ref);
+    if (Number.isFinite(hf)) T(ear, `头前引 Head ${hf.toFixed(1)}°`, hf > 15 ? C.warn : C.main);
+    if (Number.isFinite(shOff)) T(sh, `肩 Sh ${cleanZero(shOff).toFixed(1)}%H`, C.ref);
+    if (Number.isFinite(hipOff)) T(hip, `髋 Hip ${cleanZero(hipOff).toFixed(1)}%H`, C.ref);
+    if (Number.isFinite(knOff)) T(kn, `膝 Knee ${cleanZero(knOff).toFixed(1)}%H`, C.ref);
   }
 
   else if (mode === 'frontStatic') {
     const ls = p[11], rs = p[12], lh = p[23], rh = p[24], le = p[7], re = p[8];
-    const st = tilt(ls, rs), ht = tilt(lh, rh), et = tilt(le, re);
-    const sg = Math.sign(lh.x - rh.x) || 1, hipW = Math.abs(lh.x - rh.x) || 1;
+    const minSpan = Math.max(10, Math.min(w, h) * 0.02);
+    const st = safeTilt(ls, rs, minSpan);
+    const ht = safeTilt(lh, rh, minSpan);
+    const et = safeTilt(le, re, minSpan * 0.7);
     const ms = mid(ls, rs), mh = mid(lh, rh);
-    const shift = ((ms.x - mh.x) * sg / hipW) * 100;
+    const hipDx = lh.x - rh.x, hipW = Math.abs(hipDx);
+    const shW = Math.abs(ls.x - rs.x);
+    const torsoH = Math.hypot(ms.x - mh.x, ms.y - mh.y);
+    // 防止转身/遮挡瞬间左右髋水平间距趋近于 0 导致躯干侧移百分比爆炸
+    const minHipW = Math.max(12, torsoH * 0.12, shW * 0.18, Math.min(w, h) * 0.025);
+    const sg = Math.sign(hipDx) || 1;
+    const shift = vis(ls, rs, lh, rh) ? safePct((ms.x - mh.x) * sg, hipW, minHipW, 150) : NaN;
     items = [
-      item('shTilt', '双肩倾角', 'Shoulder tilt', st, '°', { note: higher(ls, rs), warn: st > 3 }),
-      item('hipTilt', '骨盆倾角', 'Pelvic tilt', ht, '°', { note: higher(lh, rh), warn: ht > 3 }),
-      item('headTilt', '头侧倾', 'Head tilt', et, '°', { note: higher(le, re), warn: et > 4 }),
-      item('trunkShift', '躯干侧移', 'Trunk shift', shift, '%', { note: shift > 0 ? '偏左 L' : '偏右 R', warn: Math.abs(shift) > 10 }),
+      item('shTilt', '双肩倾角', 'Shoulder tilt', st, '°', { note: tiltNote(st, ls, rs), warn: st > 3 }),
+      item('hipTilt', '骨盆倾角', 'Pelvic tilt', ht, '°', { note: tiltNote(ht, lh, rh), warn: ht > 3 }),
+      item('headTilt', '头侧倾', 'Head tilt', et, '°', { note: tiltNote(et, le, re), warn: et > 4 }),
+      item('trunkShift', '躯干侧移', 'Trunk shift', shift, '%髋宽', { note: dirNote(shift, '偏左 L', '偏右 R'), warn: Math.abs(shift) > 10 }),
     ];
-    hint = '倾角为连线与水平线夹角；躯干侧移=肩中点相对髋中点的水平偏移（占髋宽%）。拍摄需正对机位、相机水平。';
+    hint = '倾角为连线与水平线夹角；躯干侧移=肩中点相对髋中点的水平偏移（占髋宽%，正=偏左/负=偏右；髋宽过小或遮挡时显示 —）。拍摄需正对机位、相机水平。';
     const ext = Math.abs(ls.x - rs.x) * 0.35;
     for (const [a, b, m] of [[ls, rs, ms], [lh, rh, mh]]) {
+      if (!vis(a, b)) continue;
       L(a, b, C.main, { w: 4 });
       L({ x: Math.min(a.x, b.x) - ext, y: m.y }, { x: Math.max(a.x, b.x) + ext, y: m.y }, C.ref, { dash: true, w: 2 });
     }
-    L({ x: mh.x, y: 0 }, { x: mh.x, y: h }, C.ok, { dash: true, w: 2 });
-    T(ms, `肩 Sh ${st.toFixed(1)}° ${higher(ls, rs)}`, st > 3 ? C.warn : C.main);
-    T(mh, `髋 Hip ${ht.toFixed(1)}° ${higher(lh, rh)}`, ht > 3 ? C.warn : C.main);
+    if (vis(lh, rh)) L({ x: mh.x, y: 0 }, { x: mh.x, y: h }, C.ok, { dash: true, w: 2 });
+    if (Number.isFinite(st)) T(ms, `肩 Sh ${st.toFixed(1)}° ${tiltNote(st, ls, rs)}`, st > 3 ? C.warn : C.main);
+    if (Number.isFinite(ht)) T(mh, `髋 Hip ${ht.toFixed(1)}° ${tiltNote(ht, lh, rh)}`, ht > 3 ? C.warn : C.main);
   }
 
   else if (mode === 'frontSquat') {
-    const sg = Math.sign(p[23].x - p[24].x) || 1; // +x 指向受试者左侧
-    const hc = mid(p[23], p[24]), ac = mid(p[27], p[28]);
+    const lh = p[23], rh = p[24], la = p[27], ra = p[28];
+    const hipDx = lh.x - rh.x, hipW = Math.abs(hipDx);
+    const sg = Math.sign(hipDx) || 1; // +x 指向受试者左侧
+    const hc = mid(lh, rh), ac = mid(la, ra);
+    const minSpan = Math.max(10, Math.min(w, h) * 0.02);
+    const minLeg = Math.max(16, Math.min(w, h) * 0.04);
     const res = {};
     for (const [sd, hi, ki, ai] of [['L', 23, 25, 27], ['R', 24, 26, 28]]) {
       const H = p[hi], K = p[ki], A = p[ai];
-      const ang = angle3(H, K, A);
-      const medial = sd === 'L' ? -sg : sg;
-      const dx = A.x - H.x, dy = A.y - H.y, len = Math.hypot(dx, dy) || 1;
-      const t = ((K.x - H.x) * dx + (K.y - H.y) * dy) / (len * len);
-      const devPx = (K.x - (H.x + t * dx)) * medial;
-      const dev = (devPx / len) * 100;
-      const fppa = (180 - ang) * (devPx >= 0 ? 1 : -1); // + = 内扣 valgus
+      const dx = A.x - H.x, dy = A.y - H.y, len = Math.hypot(dx, dy);
+      let ang = NaN, fppa = NaN, dev = NaN;
+      if (vis(H, K, A) && len >= minLeg) {
+        ang = angle3(H, K, A);
+        const medial = sd === 'L' ? -sg : sg;
+        const t = ((K.x - H.x) * dx + (K.y - H.y) * dy) / (len * len);
+        const devPx = (K.x - (H.x + t * dx)) * medial;
+        dev = safePct(devPx, len, minLeg, 100);
+        fppa = Number.isFinite(ang) ? (180 - ang) * (devPx >= 0 ? 1 : -1) : NaN; // + = 内扣 valgus
+      }
       res[sd] = { ang, fppa, dev };
       const col = sd === 'L' ? C.L : C.R;
-      L(H, A, C.ref, { dash: true, w: 2 });
-      L(H, K, fppa > 10 ? C.warn : col, { w: 4 }); L(K, A, fppa > 10 ? C.warn : col, { w: 4 });
-      T(K, `${sd} ${ang.toFixed(0)}° 内扣 ${fppa.toFixed(0)}°`, fppa > 10 ? C.warn : col);
+      if (vis(H, K, A)) {
+        L(H, A, C.ref, { dash: true, w: 2 });
+        L(H, K, fppa > 10 ? C.warn : col, { w: 4 }); L(K, A, fppa > 10 ? C.warn : col, { w: 4 });
+        if (Number.isFinite(ang) && Number.isFinite(fppa)) {
+          T(K, `${sd} ${ang.toFixed(0)}° 内扣 ${fppa.toFixed(0)}°`, fppa > 10 ? C.warn : col);
+        }
+      }
     }
-    const shift = ((hc.x - ac.x) * sg / (Math.abs(p[23].x - p[24].x) || 1)) * 100;
-    const ht = tilt(p[23], p[24]);
+    const minHipW = Math.max(12, Math.abs(ac.y - hc.y) * 0.1, Math.min(w, h) * 0.025);
+    const shift = vis(lh, rh, la, ra) ? safePct((hc.x - ac.x) * sg, hipW, minHipW, 150) : NaN;
+    const ht = safeTilt(lh, rh, minSpan);
     items = [
       item('kneeL', '左膝角', 'L knee', res.L.ang),
       item('kneeR', '右膝角', 'R knee', res.R.ang),
@@ -133,25 +172,30 @@ export function analyze(mode, lm, w, h) {
       item('fppaR', '右膝内扣', 'R valgus FPPA', res.R.fppa, '°', { warn: res.R.fppa > 10 }),
       item('devL', '左膝内移', 'L knee medial', res.L.dev, '%', { warn: res.L.dev > 8 }),
       item('devR', '右膝内移', 'R knee medial', res.R.dev, '%', { warn: res.R.dev > 8 }),
-      item('shift', '重心侧移', 'Lateral shift', shift, '%', { note: shift > 0 ? '偏左 L' : '偏右 R', warn: Math.abs(shift) > 15 }),
-      item('hipTilt', '骨盆倾角', 'Pelvic tilt', ht, '°', { note: higher(p[23], p[24]), warn: ht > 4 }),
+      item('shift', '重心侧移', 'Lateral shift', shift, '%髋宽', { note: dirNote(shift, '偏左 L', '偏右 R'), warn: Math.abs(shift) > 15 }),
+      item('hipTilt', '骨盆倾角', 'Pelvic tilt', ht, '°', { note: tiltNote(ht, lh, rh), warn: ht > 4 }),
     ];
     hint = '膝角=髋-膝-踝夹角(180°=伸直)；内扣FPPA 正值=膝内扣/负值=外翻；内移=膝偏离髋-踝连线占腿长%；侧移=髋中点相对双踝中点（占髋宽%）。看 min/max 追踪最深蹲位。';
-    L({ x: ac.x, y: hc.y - Math.abs(ac.y - hc.y) * 0.2 }, { x: ac.x, y: ac.y }, C.ok, { dash: true, w: 2 });
-    L(hc, { x: ac.x, y: hc.y }, Math.abs(shift) > 15 ? C.warn : C.ok, { w: 3 });
+    if (vis(lh, rh, la, ra)) {
+      L({ x: ac.x, y: hc.y - Math.abs(ac.y - hc.y) * 0.2 }, { x: ac.x, y: ac.y }, C.ok, { dash: true, w: 2 });
+      L(hc, { x: ac.x, y: hc.y }, Math.abs(shift) > 15 ? C.warn : C.ok, { w: 3 });
+    }
   }
 
   else if (mode === 'sideSquat') {
     const s = pickSide(p); side = s.side;
     const sh = p[s.sh], hip = p[s.hip], kn = p[s.kn], an = p[s.an];
-    const trunk = fromVertical(sh, hip), tibia = fromVertical(kn, an), diff = trunk - tibia;
-    const kneeFlex = 180 - angle3(hip, kn, an), hipAng = angle3(sh, hip, kn);
-    const shAng = (hi, si, ei) => (p[si].v > 0.3 && p[ei].v > 0.3 ? angle3(p[hi], p[si], p[ei]) : NaN);
+    const trunk = vis(sh, hip) ? fromVertical(sh, hip) : NaN;
+    const tibia = vis(kn, an) ? fromVertical(kn, an) : NaN;
+    const diff = Number.isFinite(trunk) && Number.isFinite(tibia) ? trunk - tibia : NaN;
+    const kneeFlex = vis(hip, kn, an) ? 180 - angle3(hip, kn, an) : NaN;
+    const hipAng = vis(sh, hip, kn) ? angle3(sh, hip, kn) : NaN;
+    const shAng = (hi, si, ei) => (p[si].v > 0.3 && p[ei].v > 0.3 && p[hi].v > 0.3 ? angle3(p[hi], p[si], p[ei]) : NaN);
     const shL = shAng(23, 11, 13), shR = shAng(24, 12, 14);
     items = [
       item('trunk', '躯干前倾', 'Trunk lean', trunk),
       item('tibia', '胫骨前倾', 'Tibia angle', tibia),
-      item('diff', '躯干-胫骨差', 'Trunk−Tibia', diff, '°', { note: diff > 0 ? '躯干更倾' : '胫骨更倾', warn: Math.abs(diff) > 15 }),
+      item('diff', '躯干-胫骨差', 'Trunk−Tibia', diff, '°', { note: dirNote(diff, '躯干更倾', '胫骨更倾', '接近平行', 1), warn: Math.abs(diff) > 15 }),
       item('kneeFlex', '屈膝角', 'Knee flex', kneeFlex),
       item('hipAng', '髋角', 'Hip angle', hipAng),
       item('shL', '左肩角', 'L shoulder', shL),
@@ -162,9 +206,9 @@ export function analyze(mode, lm, w, h) {
     L(hip, { x: hip.x, y: hip.y - up }, C.ref, { dash: true, w: 2 });
     L(an, { x: an.x, y: an.y - up }, C.ref, { dash: true, w: 2 });
     L(hip, sh, C.main, { w: 4 }); L(an, kn, C.ok, { w: 4 }); L(hip, kn, C.bone, { w: 3 });
-    T(hip, `躯干 Trunk ${trunk.toFixed(0)}°`, C.main);
-    T(an, `胫骨 Tibia ${tibia.toFixed(0)}°`, C.ok);
-    T(kn, `屈膝 ${kneeFlex.toFixed(0)}°`, C.ref);
+    if (Number.isFinite(trunk)) T(hip, `躯干 Trunk ${trunk.toFixed(0)}°`, C.main);
+    if (Number.isFinite(tibia)) T(an, `胫骨 Tibia ${tibia.toFixed(0)}°`, C.ok);
+    if (Number.isFinite(kneeFlex)) T(kn, `屈膝 ${kneeFlex.toFixed(0)}°`, C.ref);
     for (const [sd, si, ei, wi, v] of [['L', 11, 13, 15, shL], ['R', 12, 14, 16, shR]]) {
       if (!Number.isFinite(v)) continue;
       const col = sd === 'L' ? C.L : C.R;

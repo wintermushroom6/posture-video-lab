@@ -128,6 +128,8 @@ function loop() {
 }
 requestAnimationFrame(loop);
 
+const fmtNum = (n, d = 1) => (Math.abs(n) < 0.5 * 10 ** -d ? 0 : n).toFixed(d);
+
 function renderMetrics() {
   const el = $('#metrics');
   if (!result) {
@@ -136,8 +138,14 @@ function renderMetrics() {
   }
   el.innerHTML = result.items.map((it) => {
     const st = stats.get(it.key);
-    const v = Number.isFinite(it.value) ? `${it.value.toFixed(it.digits)}<small>${esc(it.unit)} ${esc(it.note)}</small>` : '—';
-    return `<div class="m${it.warn ? ' warn' : ''}"><div class="k">${esc(it.zh)}<small>${esc(it.en)}</small></div><div class="v">${v}</div>${st && st.n > 1 ? `<div class="s">${st.min.toFixed(0)} / ${(st.sum / st.n).toFixed(0)} / ${st.max.toFixed(0)}</div>` : ''}</div>`;
+    const d = it.digits ?? 1;
+    const v = Number.isFinite(it.value)
+      ? `${fmtNum(it.value, d)}<small>${esc(it.unit)}${it.note ? ' ' + esc(it.note) : ''}</small>`
+      : '—';
+    const statLine = st && st.n > 1
+      ? `<div class="s" title="min / avg / max">${fmtNum(st.min, d)} / ${fmtNum(st.sum / st.n, d)} / ${fmtNum(st.max, d)}${esc(it.unit)}</div>`
+      : '';
+    return `<div class="m${it.warn ? ' warn' : ''}"><div class="k">${esc(it.zh)}<small>${esc(it.en)}</small></div><div class="v">${v}</div>${statLine}</div>`;
   }).join('') + `<div class="hint">${esc(result.hint)}　小字：min / avg / max</div>`;
 }
 
@@ -291,7 +299,7 @@ function buildReport(md) {
     out.push(`时间：${new Date(r.createdAt).toLocaleString()}｜视频：${r.fileName || '-'} @ ${fmtT(r.videoTime)}${r.side ? `｜观测侧：${r.side}` : ''}`, '');
     if (md) out.push('| 指标 Metric | 数值 Value | 范围 min/avg/max | 提示 |', '|---|---|---|---|');
     for (const i of r.items) {
-      const s = r.stats?.[i.key]; const rng = s ? `${s.min} / ${s.avg} / ${s.max}` : '-';
+      const s = r.stats?.[i.key]; const rng = s ? `${s.min} / ${s.avg} / ${s.max}${i.unit || ''}` : '-';
       out.push(md ? `| ${i.zh} ${i.en} | ${itemValue(i)} | ${rng} | ${i.warn ? '⚠️' : ''} |` : `- ${i.zh} ${i.en}：${itemValue(i)}（${rng}）${i.warn ? ' ⚠' : ''}`);
     }
     out.push('');
@@ -309,14 +317,25 @@ $('#btnExpJson').onclick = () => {
 };
 
 // ———————————————— Gemini AI 解读 ————————————————
+let aiAbort = null;
 async function runAI(imageDataUrl, payload) {
+  aiAbort?.abort();
+  const ctrl = new AbortController();
+  aiAbort = ctrl;
   const out = $('#aiOut'); lastAI = null;
   out.innerHTML = '<p class="muted">正在请求 Gemini，请稍候…</p>';
   if (!$('#dlgAI').open) $('#dlgAI').showModal();
   try {
-    lastAI = await analyzeWithGemini({ imageDataUrl, payload });
+    const res = await analyzeWithGemini({ imageDataUrl, payload, signal: ctrl.signal });
+    if (aiAbort !== ctrl) return;
+    lastAI = res;
     out.innerHTML = renderGeminiHTML(lastAI);
-  } catch (e) { out.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  } catch (e) {
+    if (e?.name === 'AbortError' || aiAbort !== ctrl) return;
+    out.innerHTML = `<p class="err">${esc(e?.message || String(e))}</p>`;
+  } finally {
+    if (aiAbort === ctrl) aiAbort = null;
+  }
 }
 $('#btnAI').onclick = () => {
   if (!getGeminiConfig().apiKey) { toast('请先在设置中填写 Gemini API Key'); return openSettings(); }
@@ -326,20 +345,34 @@ $('#btnAI').onclick = () => {
   runAI(c.toDataURL('image/jpeg', 0.8), snapshotPayload());
 };
 $('#btnAIClose').onclick = () => $('#dlgAI').close();
+$('#dlgAI').addEventListener('close', () => { aiAbort?.abort(); aiAbort = null; });
 $('#btnAICopy').onclick = async () => {
   if (!lastAI) return;
   try { await navigator.clipboard.writeText(geminiToText(lastAI)); toast('已复制'); } catch { toast('复制失败'); }
 };
 
 // ———————————————— 设置 ————————————————
+function setKeyVisible(show) {
+  const inp = $('#setKey'), btn = $('#btnToggleKey');
+  inp.classList.toggle('masked', !show);
+  btn.textContent = show ? '隐藏' : '显示';
+  btn.setAttribute('aria-pressed', String(show));
+  btn.setAttribute('aria-label', show ? '隐藏 API Key' : '显示 API Key');
+}
 function openSettings() {
   const g = getGeminiConfig();
   $('#setSource').value = settings.source; $('#setFps').value = settings.fps;
   $('#setKey').value = g.apiKey; $('#setModel').value = g.model;
+  setKeyVisible(false);
+  $('#dlgSettings').returnValue = '';
   $('#dlgSettings').showModal();
 }
 $('#btnSettings').onclick = openSettings;
+$('#btnToggleKey').onclick = () => setKeyVisible($('#setKey').classList.contains('masked'));
+$('#btnCancelSettings').onclick = () => $('#dlgSettings').close('cancel');
+$('#btnSaveSettings').onclick = () => $('#dlgSettings').close('save');
 $('#dlgSettings').addEventListener('close', () => {
+  setKeyVisible(false);
   if ($('#dlgSettings').returnValue !== 'save') return;
   setGeminiConfig({ apiKey: $('#setKey').value, model: $('#setModel').value });
   settings.fps = Math.min(240, Math.max(10, +$('#setFps').value || 30));
