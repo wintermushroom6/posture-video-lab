@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#07090c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="体态Lab">
+<title>体态视频实验室 · Posture Video Lab</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <h1>体态视频实验室 <small>Posture Lab</small></h1>
+  <span id="status" class="status">初始化…</span>
+  <button id="btnSettings" class="icon" aria-label="设置 Settings">⚙</button>
+</header>
+
+<main>
+  <div id="stage" class="stage">
+    <video id="video" playsinline webkit-playsinline muted preload="auto"></video>
+    <canvas id="overlay"></canvas>
+    <label id="emptyHint" class="empty" for="fileInput">点击导入 / 拍摄视频<br><small>Tap to import or record a video</small></label>
+  </div>
+  <section id="metrics" class="metrics" aria-live="polite"></section>
+</main>
+
+<footer class="dock">
+  <div class="row timeline">
+    <span id="tCur">0:00.00</span>
+    <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="时间轴">
+    <span id="tDur">0:00.00</span>
+  </div>
+  <div class="row ctrls">
+    <button id="btnPrev">⏮<small>上一帧 Prev</small></button>
+    <button id="btnPlay" class="primary" aria-label="播放/暂停">▶</button>
+    <button id="btnNext">⏭<small>下一帧 Next</small></button>
+  </div>
+  <div class="row speeds" id="speeds">
+    <button data-rate="0.25">0.25x</button>
+    <button data-rate="0.5">0.5x</button>
+    <button data-rate="1" class="on">1x</button>
+    <button id="btnCross">十字线<small>Grid</small></button>
+  </div>
+  <div class="row">
+    <select id="mode" aria-label="评估模式"></select>
+  </div>
+  <div class="row actions">
+    <label class="btn" for="fileInput">导入视频<small>Import</small></label>
+    <button id="btnSnap" class="accent">定格记录<small>Snapshot</small></button>
+    <button id="btnAI">AI 解读<small>Gemini</small></button>
+    <button id="btnRecords">记录<small>Records</small></button>
+  </div>
+  <input id="fileInput" class="vh" type="file" accept="video/*">
+</footer>
+
+<div id="toast" class="toast" hidden></div>
+
+<dialog id="dlgSettings">
+  <form method="dialog">
+    <h2>设置 Settings</h2>
+    <label class="field">MediaPipe 资源来源 Source
+      <select id="setSource">
+        <option value="local">本地 ./assets/mediapipe/（推荐）</option>
+        <option value="cdn">官方 CDN 备用（jsDelivr + Google Storage）</option>
+      </select>
+    </label>
+    <label class="field">视频帧率（用于逐帧步进）FPS
+      <input id="setFps" type="number" min="10" max="240" step="1">
+    </label>
+    <label class="field">Gemini API Key（仅保存在本机 localStorage）
+      <input id="setKey" type="password" autocomplete="off" placeholder="AIza…">
+    </label>
+    <label class="field">Gemini 模型名称 Model
+      <input id="setModel" type="text" autocomplete="off" placeholder="gemini-flash-latest">
+    </label>
+    <div class="row">
+      <button value="cancel">取消</button>
+      <button id="btnSaveSettings" value="save" class="accent">保存</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button type="button" id="btnClearKey" class="danger">清除 API Key</button>
+      <button type="button" id="btnClearAll" class="danger">清空全部记录</button>
+    </div>
+    <p class="muted small">本工具仅作体态观察参考，不构成医疗诊断。视频全程在本机处理，不会上传；仅在点击「AI 解读」时将定格图与角度数据发送至 Google Gemini API。</p>
+  </form>
+</dialog>
+
+<dialog id="dlgRecords">
+  <h2>定格记录 Records <small id="recCount" class="muted"></small></h2>
+  <div class="row wrap">
+    <button id="btnExpMd">导出 Markdown</button>
+    <button id="btnExpTxt">导出 TXT</button>
+    <button id="btnExpJson">导出 JSON</button>
+  </div>
+  <div id="recList" class="reclist"></div>
+  <div class="row">
+    <button id="btnRecClear" class="danger">清空</button>
+    <button id="btnRecClose">关闭</button>
+  </div>
+</dialog>
+
+<dialog id="dlgAI">
+  <h2>AI 康复解读 <small class="muted">Gemini</small></h2>
+  <div id="aiOut" class="ai"></div>
+  <div class="row">
+    <button id="btnAICopy">复制文本</button>
+    <button id="btnAIClose">关闭</button>
+  </div>
+</dialog>
+
+<dialog id="dlgConfirm">
+  <form method="dialog">
+    <p id="confirmMsg"></p>
+    <div class="row">
+      <button value="cancel">取消</button>
+      <button value="ok" class="danger">确定</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

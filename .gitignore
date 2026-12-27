@@ -1,0 +1,27 @@
+# 测试视频（严禁提交实拍视频）
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.webm
+*.mkv
+*.avi
+*.m4v
+*.M4V
+
+# 敏感文件
+.env
+.env.*
+*.key
+*.pem
+*.secret
+
+# 构建/本地产物（MediaPipe 资源仅在 CI 中下载）
+_site/
+assets/mediapipe/
+node_modules/
+package/
+*.tgz
+*.task
+*.wasm
+.DS_Store

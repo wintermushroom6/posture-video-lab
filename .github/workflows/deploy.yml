@@ -1,0 +1,78 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  # 固定版本：@mediapipe/tasks-vision（npm）与 pose_landmarker_lite（float16 / v1）
+  # 修改版本时需同步 app.js 的 MP_VERSION 与 sw.js 的 MP_CACHE
+  MP_VERSION: "0.10.14"
+  MODEL_URL: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: JS syntax check (node --check)
+        run: |
+          set -e
+          mkdir -p /tmp/chk
+          for f in app.js angles.js gemini.js; do
+            cp "$f" "/tmp/chk/${f%.js}.mjs"
+            node --check "/tmp/chk/${f%.js}.mjs"
+            echo "OK $f (ESM)"
+          done
+          node --check sw.js && echo "OK sw.js"
+          node -e "JSON.parse(require('fs').readFileSync('manifest.json','utf8')); console.log('OK manifest.json')"
+
+      - name: Assemble site
+        run: |
+          set -e
+          mkdir -p _site/assets/mediapipe
+          cp index.html styles.css app.js angles.js gemini.js sw.js manifest.json _site/
+          cp -r icons _site/
+
+      - name: Fetch MediaPipe tasks-vision ${{ env.MP_VERSION }} + pose model
+        run: |
+          set -e
+          npm pack "@mediapipe/tasks-vision@${MP_VERSION}" --silent
+          tar -xzf "mediapipe-tasks-vision-${MP_VERSION}.tgz"
+          cp package/vision_bundle.mjs _site/assets/mediapipe/
+          cp -r package/wasm _site/assets/mediapipe/wasm
+          curl -fsSL --retry 3 -o _site/assets/mediapipe/pose_landmarker_lite.task "$MODEL_URL"
+          test -s _site/assets/mediapipe/pose_landmarker_lite.task
+          echo "tasks-vision ${MP_VERSION} | model: ${MODEL_URL}" > _site/assets/mediapipe/VERSION.txt
+          ls -la _site/assets/mediapipe _site/assets/mediapipe/wasm
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
