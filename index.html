@@ -47,19 +47,27 @@
     <button data-rate="1" class="on">1x</button>
     <button id="btnCross">十字线<small>Grid</small></button>
   </div>
-  <div class="row">
+  <div class="row mode-row">
     <select id="mode" aria-label="评估模式"></select>
+    <button type="button" id="btnFilter" class="filter-btn" aria-label="关键点平滑滤波">滤波:轻<small>Filter</small></button>
   </div>
   <div class="row actions">
     <label class="btn" for="fileInput">导入视频<small>Import</small></label>
-    <button id="btnSnap" class="accent">定格记录<small>Snapshot</small></button>
-    <button id="btnAI">AI 解读<small>Gemini</small></button>
-    <button id="btnRecords">记录<small>Records</small></button>
+    <button type="button" id="btnSnap" class="accent">定格记录<small>Snapshot</small></button>
+    <button type="button" id="btnScan">扫描曲线<small>Curve</small></button>
+    <button type="button" id="btnAI">AI 解读<small>Gemini</small></button>
+    <button type="button" id="btnRecords">记录<small>Records</small></button>
   </div>
   <input id="fileInput" class="vh" type="file" accept="video/*">
 </footer>
 
 <div id="toast" class="toast" hidden></div>
+
+<div id="updateBar" class="update-bar" role="status" hidden>
+  <span>有新版本，点击刷新</span>
+  <button type="button" id="btnUpdateReload" class="accent">刷新更新</button>
+  <button type="button" id="btnUpdateDismiss" class="icon-sm" aria-label="关闭提示">✕</button>
+</div>
 
 <dialog id="dlgSettings">
   <div class="settings-body">
@@ -80,8 +88,23 @@
         <button type="button" id="btnToggleKey" class="key-toggle" aria-label="显示 API Key" aria-pressed="false">显示</button>
       </div>
     </div>
-    <label class="field">Gemini 模型名称 Model
-      <input id="setModel" type="text" autocomplete="off" spellcheck="false" placeholder="gemini-flash-latest">
+    <label class="field">Gemini 模型预设 Model Preset
+      <select id="setModelPreset">
+        <option value="gemini-helium">gemini-helium（默认推荐）</option>
+        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（极速轻量）</option>
+        <option value="gemini-3.8-flash">gemini-3.8-flash（备选）</option>
+        <option value="__custom__">自定义模型名称…</option>
+      </select>
+    </label>
+    <label class="field">Gemini 模型名称（支持手动自定义）Model
+      <input id="setModel" type="text" autocomplete="off" spellcheck="false" placeholder="gemini-helium">
+    </label>
+    <label class="field">思考深度 Thinking Level
+      <select id="setThinking">
+        <option value="LOW">LOW（低 · 更快）</option>
+        <option value="MEDIUM">MEDIUM（中 · 默认推荐）</option>
+        <option value="HIGH">HIGH（高 · 更深入）</option>
+      </select>
     </label>
     <div class="row">
       <button type="button" id="btnCancelSettings">取消</button>
@@ -95,26 +118,64 @@
   </div>
 </dialog>
 
+<dialog id="dlgScan">
+  <h2>整段扫描与角度曲线 <small id="scanModeLbl" class="muted"></small></h2>
+  <div class="row scan-bar">
+    <select id="scanInterval" aria-label="采样步长">
+      <option value="0.1">每 0.1s（高密）</option>
+      <option value="0.15" selected>每 0.15s（推荐）</option>
+      <option value="0.2">每 0.2s（标准）</option>
+      <option value="0.5">每 0.5s（长视频）</option>
+    </select>
+    <button type="button" id="btnScanStart" class="accent">开始扫描</button>
+    <button type="button" id="btnScanCancel" class="danger" hidden>取消</button>
+  </div>
+  <div id="scanProgWrap" class="scan-prog" hidden>
+    <progress id="scanProg" max="100" value="0"></progress>
+    <span id="scanProgTxt" class="muted small">0%</span>
+  </div>
+  <div id="scanTabs" class="scan-tabs"></div>
+  <div id="scanChart" class="scan-chart">
+    <p class="muted small">点击「开始扫描」遍历整段视频，自动绘制关键角度/偏移曲线并标出极值帧。</p>
+  </div>
+  <div id="scanExtrema" class="scan-extrema"></div>
+  <div class="row" style="margin-top:10px">
+    <button type="button" id="btnScanClose">关闭</button>
+  </div>
+</dialog>
+
 <dialog id="dlgRecords">
   <h2>定格记录 Records <small id="recCount" class="muted"></small></h2>
   <div class="row wrap">
-    <button id="btnExpMd">导出 Markdown</button>
-    <button id="btnExpTxt">导出 TXT</button>
-    <button id="btnExpJson">导出 JSON</button>
+    <button type="button" id="btnRecCompare" class="accent" disabled>双图对比 (0/2)</button>
+    <button type="button" id="btnExpMd">导出 MD</button>
+    <button type="button" id="btnExpTxt">导出 TXT</button>
+    <button type="button" id="btnExpJson">导出 JSON</button>
   </div>
+  <p class="muted small" style="margin:0 0 8px">勾选任意 2 条记录可进入双图对比视图（同步显示标注图与指标 Δ 差值）。</p>
   <div id="recList" class="reclist"></div>
   <div class="row">
-    <button id="btnRecClear" class="danger">清空</button>
-    <button id="btnRecClose">关闭</button>
+    <button type="button" id="btnRecClear" class="danger">清空</button>
+    <button type="button" id="btnRecClose">关闭</button>
+  </div>
+</dialog>
+
+<dialog id="dlgCompare">
+  <h2>双图对比 <small class="muted">Compare</small></h2>
+  <div id="cmpOut" class="cmp"></div>
+  <div class="row" style="margin-top:10px">
+    <button type="button" id="btnCmpCopy" class="accent">复制对比报告</button>
+    <button type="button" id="btnCmpClose">关闭</button>
   </div>
 </dialog>
 
 <dialog id="dlgAI">
   <h2>AI 康复解读 <small class="muted">Gemini</small></h2>
   <div id="aiOut" class="ai"></div>
-  <div class="row">
-    <button id="btnAICopy">复制文本</button>
-    <button id="btnAIClose">关闭</button>
+  <div class="row wrap" style="margin-top:10px;margin-bottom:0">
+    <button type="button" id="btnAICopy">复制全文</button>
+    <button type="button" id="btnAICopyMuscles">复制肌群清单</button>
+    <button type="button" id="btnAIClose">关闭</button>
   </div>
 </dialog>
 

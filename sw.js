@@ -1,15 +1,20 @@
 // sw.js — 页面壳缓存优先；MediaPipe wasm/.task 按需首次加载后再缓存（不预缓存，避免安装卡死）
 // ⚠️ 修改任何前端文件后请递增 CACHE_VERSION
-const CACHE_VERSION = 'v1.0.1';
+const CACHE_VERSION = 'v2.0.0';
 const SHELL_CACHE = `pvl-shell-${CACHE_VERSION}`;
 const MP_CACHE = 'pvl-mediapipe-0.10.14'; // 与 MediaPipe 版本绑定，升级版本时同步修改
 const SHELL_FILES = [
   './', './index.html', './styles.css', './app.js', './angles.js', './gemini.js',
+  './filter.js', './chart.js', './compare.js',
   './manifest.json', './icons/icon-192.png', './icons/icon-512.png',
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_FILES)));
+});
+
+self.addEventListener('message', (e) => {
+  if (e.data?.type === 'SKIP_WAITING') self.skipWaiting();
 });
 
 self.addEventListener('activate', (e) => {

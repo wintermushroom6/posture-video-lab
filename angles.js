@@ -15,12 +15,45 @@ export const C = { L: '#4fc3f7', R: '#ffab40', ref: '#00e5ff', main: '#ffee58', 
 const CONN = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [27, 29], [29, 31], [27, 31], [28, 30], [30, 32], [28, 32], [7, 11], [8, 12]];
 const JOINTS = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 31, 32];
 const VIS = 0.4;
+const CONF_LOW = 0.5;
+const CONF_MIN = 0.15;
 
 const deg = (r) => (r * 180) / Math.PI;
-const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, v: Math.min(a.v, b.v) });
-const toPx = (lm, w, h) => lm.map((q) => ({ x: q.x * w, y: q.y * h, v: q.visibility ?? 1 }));
-const vis = (...pts) => pts.every((q) => q && q.v > VIS);
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, v: Math.min(a.v, b.v), conf: Math.min(a.conf, b.conf) });
+const toPx = (lm, w, h) => lm.map((q) => {
+  const v = q.visibility ?? 1;
+  const pr = q.presence ?? 1;
+  return { x: q.x * w, y: q.y * h, nx: q.x, ny: q.y, v, pr, conf: Math.min(v, pr) };
+});
+const vis = (...pts) => pts.every((q) => q && q.conf > VIS);
+const lowConf = (...pts) => pts.some((q) => !q || q.conf < CONF_LOW);
+const outOfFrame = (q) => !q || q.nx < 0.015 || q.nx > 0.985 || q.ny < 0.015 || q.ny > 0.985;
 const cleanZero = (v, d = 1) => (Number.isFinite(v) && Math.abs(v) < 0.5 * 10 ** -d ? 0 : v);
+
+function detectFramingAlerts(mode, p, side, { narrowHip = false } = {}) {
+  const alerts = [];
+  const add = (msg) => { if (!alerts.includes(msg)) alerts.push(msg); };
+  const bad = (...ids) => ids.some((i) => !p[i] || p[i].conf < CONF_LOW || outOfFrame(p[i]));
+  const clipped = (...ids) => ids.some((i) => outOfFrame(p[i]));
+
+  if (mode === 'sideStatic') {
+    const ids = side === 'L' ? { ear: 7, sh: 11, hip: 23, kn: 25, an: 27 } : { ear: 8, sh: 12, hip: 24, kn: 26, an: 28 };
+    if (bad(ids.kn, ids.an)) add(clipped(ids.kn, ids.an) ? '膝/踝未入镜，请退后拍全身' : '膝/踝置信度低或被遮挡');
+    if (bad(ids.ear, ids.sh, ids.hip)) add('侧视部分遮挡，建议调整机位');
+  } else if (mode === 'frontStatic') {
+    if (narrowHip) add('躯干偏侧或髋宽过小，请正对机位');
+    if (bad(11, 12, 23, 24)) add('肩/髋部分遮挡或置信度偏低');
+    if (bad(7, 8)) add('头部/耳部未清晰入镜');
+  } else if (mode === 'frontSquat') {
+    if (bad(25, 26, 27, 28)) add(clipped(25, 26, 27, 28) ? '膝/踝未入镜，请退后拍全身' : '膝/踝被遮挡或置信度偏低');
+    if (narrowHip || bad(23, 24)) add('髋部遮挡或未正对机位');
+  } else if (mode === 'sideSquat') {
+    const ids = side === 'L' ? { sh: 11, hip: 23, kn: 25, an: 27 } : { sh: 12, hip: 24, kn: 26, an: 28 };
+    if (bad(ids.kn, ids.an)) add(clipped(ids.kn, ids.an) ? '膝/踝未入镜，请退后拍全身' : '膝/踝被遮挡或置信度偏低');
+    if (bad(ids.sh, ids.hip)) add('侧视部分遮挡，建议调整机位');
+  }
+  return alerts.slice(0, 2);
+}
 
 /** 安全百分比计算：分母过小或结果超出合理生理范围时返回 NaN，避免极端噪点污染统计 */
 function safePct(num, denom, minDenom, maxAbs = 150) {
@@ -66,9 +99,12 @@ function pickSide(p) {
 export function analyze(mode, lm, w, h) {
   const p = toPx(lm, w, h);
   const lines = [], labels = [];
-  const L = (a, b, color, o = {}) => lines.push({ a, b, color, dash: !!o.dash, w: o.w });
+  const L = (a, b, color, o = {}) => lines.push({
+    a, b, color, dash: !!o.dash, w: o.w,
+    lowConf: o.lowConf ?? ((a.conf !== undefined && a.conf < CONF_LOW) || (b.conf !== undefined && b.conf < CONF_LOW)),
+  });
   const T = (at, text, color = C.main) => labels.push({ at, text, color });
-  let items = [], hint = '', side;
+  let items = [], hint = '', side, narrowHip = false;
 
   if (mode === 'sideStatic') {
     const s = pickSide(p); side = s.side;
@@ -112,6 +148,7 @@ export function analyze(mode, lm, w, h) {
     const torsoH = Math.hypot(ms.x - mh.x, ms.y - mh.y);
     // 防止转身/遮挡瞬间左右髋水平间距趋近于 0 导致躯干侧移百分比爆炸
     const minHipW = Math.max(12, torsoH * 0.12, shW * 0.18, Math.min(w, h) * 0.025);
+    narrowHip = vis(lh, rh) && hipW < minHipW;
     const sg = Math.sign(hipDx) || 1;
     const shift = vis(ls, rs, lh, rh) ? safePct((ms.x - mh.x) * sg, hipW, minHipW, 150) : NaN;
     items = [
@@ -163,6 +200,7 @@ export function analyze(mode, lm, w, h) {
       }
     }
     const minHipW = Math.max(12, Math.abs(ac.y - hc.y) * 0.1, Math.min(w, h) * 0.025);
+    narrowHip = vis(lh, rh) && hipW < minHipW;
     const shift = vis(lh, rh, la, ra) ? safePct((hc.x - ac.x) * sg, hipW, minHipW, 150) : NaN;
     const ht = safeTilt(lh, rh, minSpan);
     items = [
@@ -190,7 +228,7 @@ export function analyze(mode, lm, w, h) {
     const diff = Number.isFinite(trunk) && Number.isFinite(tibia) ? trunk - tibia : NaN;
     const kneeFlex = vis(hip, kn, an) ? 180 - angle3(hip, kn, an) : NaN;
     const hipAng = vis(sh, hip, kn) ? angle3(sh, hip, kn) : NaN;
-    const shAng = (hi, si, ei) => (p[si].v > 0.3 && p[ei].v > 0.3 && p[hi].v > 0.3 ? angle3(p[hi], p[si], p[ei]) : NaN);
+    const shAng = (hi, si, ei) => (p[si].conf > 0.3 && p[ei].conf > 0.3 && p[hi].conf > 0.3 ? angle3(p[hi], p[si], p[ei]) : NaN);
     const shL = shAng(23, 11, 13), shR = shAng(24, 12, 14);
     items = [
       item('trunk', '躯干前倾', 'Trunk lean', trunk),
@@ -216,7 +254,8 @@ export function analyze(mode, lm, w, h) {
       T(p[si], `${sd}肩 ${v.toFixed(0)}°`, col);
     }
   }
-  return { mode, side, hint, items, lines, labels };
+  const alerts = detectFramingAlerts(mode, p, side, { narrowHip });
+  return { mode, side, hint, items, lines, labels, alerts };
 }
 
 /** 统计追踪：每个指标的 min / max / avg，用于趋势与最深位判断 */
@@ -248,7 +287,7 @@ function pill(ctx, x, y, text, color, s, maxX) {
 }
 
 /**
- * 绘制骨骼 + 模式参考线 + 角度标签。
+ * 绘制骨骼 + 模式参考线 + 角度标签 + 低置信度虚线与角落机位提醒。
  * @param rect 视频内容在画布中的矩形（已含 DPR）；s 线宽/字号缩放
  * @param summary 为 true 时左上角叠加完整指标面板（用于定格导出图）
  */
@@ -257,24 +296,85 @@ export function drawOverlay(ctx, res, lm, vw, vh, rect, s, summary = false, titl
   const p = toPx(lm, vw, vh);
   ctx.save();
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  ctx.strokeStyle = C.bone; ctx.lineWidth = 2 * s; ctx.beginPath();
-  for (const [i, j] of CONN) if (p[i].v > VIS && p[j].v > VIS) { ctx.moveTo(X(p[i].x), Y(p[i].y)); ctx.lineTo(X(p[j].x), Y(p[j].y)); }
+
+  // 1) 高置信度骨骼（实线）
+  ctx.strokeStyle = C.bone; ctx.lineWidth = 2 * s; ctx.setLineDash([]); ctx.beginPath();
+  for (const [i, j] of CONN) {
+    if (p[i].conf >= CONF_LOW && p[j].conf >= CONF_LOW) {
+      ctx.moveTo(X(p[i].x), Y(p[i].y)); ctx.lineTo(X(p[j].x), Y(p[j].y));
+    }
+  }
   ctx.stroke();
+
+  // 2) 低置信度骨骼（< 0.5 且 >= 0.15：半透明虚线）
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,.32)'; ctx.lineWidth = 1.8 * s; ctx.setLineDash([5 * s, 5 * s]); ctx.beginPath();
+  for (const [i, j] of CONN) {
+    const low = p[i].conf < CONF_LOW || p[j].conf < CONF_LOW;
+    if (low && p[i].conf >= CONF_MIN && p[j].conf >= CONF_MIN) {
+      ctx.moveTo(X(p[i].x), Y(p[i].y)); ctx.lineTo(X(p[j].x), Y(p[j].y));
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+
+  // 3) 模式测量参考线
   for (const l of res.lines) {
-    ctx.setLineDash(l.dash ? [7 * s, 6 * s] : []);
+    ctx.save();
+    if (l.lowConf) {
+      ctx.globalAlpha = 0.4;
+      ctx.setLineDash([5 * s, 5 * s]);
+    } else {
+      ctx.setLineDash(l.dash ? [7 * s, 6 * s] : []);
+    }
     ctx.strokeStyle = l.color; ctx.lineWidth = (l.w ?? 3) * s;
     ctx.beginPath(); ctx.moveTo(X(l.a.x), Y(l.a.y)); ctx.lineTo(X(l.b.x), Y(l.b.y)); ctx.stroke();
+    ctx.restore();
   }
+
+  // 4) 关节点（>= 0.5 实心圆；< 0.5 且 >= 0.15 半透明虚线圈）
   ctx.setLineDash([]);
   for (const i of JOINTS) {
-    if (p[i].v <= VIS) continue;
-    ctx.fillStyle = i === 0 ? '#fff' : i % 2 ? C.L : C.R;
-    ctx.beginPath(); ctx.arc(X(p[i].x), Y(p[i].y), 4 * s, 0, Math.PI * 2); ctx.fill();
+    if (p[i].conf < CONF_MIN) continue;
+    const col = i === 0 ? '#fff' : i % 2 ? C.L : C.R;
+    const cx = X(p[i].x), cy = Y(p[i].y);
+    if (p[i].conf >= CONF_LOW) {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(cx, cy, 4 * s, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.save();
+      ctx.globalAlpha = 0.38;
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(cx, cy, 3.5 * s, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = col; ctx.lineWidth = 1.4 * s; ctx.setLineDash([2.5 * s, 2.5 * s]);
+      ctx.beginPath(); ctx.arc(cx, cy, 5.5 * s, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
   }
+
+  // 5) 角度标签
   ctx.font = `600 ${13 * s}px system-ui,-apple-system,"PingFang SC",sans-serif`;
   ctx.textBaseline = 'middle';
   const maxX = rect.x + rect.w;
   for (const t of res.labels) pill(ctx, X(t.at.x) + 10 * s, Y(t.at.y) - 14 * s, t.text, t.color, s, maxX);
+
+  // 6) 右上角简短中文机位/置信度提醒
+  if (res.alerts?.length) {
+    ctx.font = `600 ${11.5 * s}px system-ui,-apple-system,"PingFang SC",sans-serif`;
+    const hh = 20 * s;
+    res.alerts.forEach((msg, idx) => {
+      const txt = `⚠ ${msg}`;
+      const bw = ctx.measureText(txt).width + 12 * s;
+      const bx = Math.max(rect.x + 6 * s, rect.x + rect.w - bw - 8 * s);
+      const by = rect.y + 8 * s + idx * (hh + 5 * s);
+      ctx.fillStyle = 'rgba(26,18,6,.78)';
+      if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(bx, by, bw, hh, 5 * s); ctx.fill(); } else ctx.fillRect(bx, by, bw, hh);
+      ctx.strokeStyle = 'rgba(255,214,0,.55)'; ctx.lineWidth = 1 * s; ctx.stroke();
+      ctx.fillStyle = '#ffd600';
+      ctx.fillText(txt, bx + 6 * s, by + hh / 2);
+    });
+  }
+
   if (summary) {
     const rows = [title, ...res.items.map((it) => `${it.zh} ${it.en}: ${fmtItem(it)}`)].filter(Boolean);
     ctx.font = `600 ${12 * s}px system-ui,-apple-system,"PingFang SC",sans-serif`;

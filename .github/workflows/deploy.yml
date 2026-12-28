@@ -34,7 +34,7 @@ jobs:
         run: |
           set -e
           mkdir -p /tmp/chk
-          for f in app.js angles.js gemini.js; do
+          for f in app.js angles.js gemini.js filter.js chart.js compare.js; do
             cp "$f" "/tmp/chk/${f%.js}.mjs"
             node --check "/tmp/chk/${f%.js}.mjs"
             echo "OK $f (ESM)"
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -e
           mkdir -p _site/assets/mediapipe
-          cp index.html styles.css app.js angles.js gemini.js sw.js manifest.json _site/
+          cp index.html styles.css app.js angles.js gemini.js filter.js chart.js compare.js sw.js manifest.json _site/
           cp -r icons _site/
 
       - name: Fetch MediaPipe tasks-vision ${{ env.MP_VERSION }} + pose model

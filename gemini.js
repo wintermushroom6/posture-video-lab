@@ -1,31 +1,53 @@
-// gemini.js — Gemini API 封装（API Key / 模型名仅保存在本机 localStorage，不硬编码）
+// gemini.js — Gemini API 封装（API Key / 模型名 / 思考深度仅保存在本机 localStorage，不硬编码）
 const KEY = 'pvl.gemini';
-export const DEFAULT_MODEL = 'gemini-flash-latest';
+export const DEFAULT_MODEL = 'gemini-helium';
+export const MODEL_PRESETS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+export const THINKING_LEVELS = ['LOW', 'MEDIUM', 'HIGH'];
+export const DEFAULT_THINKING_LEVEL = 'MEDIUM';
+
+function normThinkingLevel(v) {
+  const up = String(v || '').trim().toUpperCase();
+  return THINKING_LEVELS.includes(up) ? up : DEFAULT_THINKING_LEVEL;
+}
 
 export function getGeminiConfig() {
   let c = {};
   try { c = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { /* ignore */ }
-  return { apiKey: c.apiKey || '', model: c.model || DEFAULT_MODEL };
+  return {
+    apiKey: c.apiKey || '',
+    model: c.model || DEFAULT_MODEL,
+    thinkingLevel: normThinkingLevel(c.thinkingLevel),
+  };
 }
-export function setGeminiConfig({ apiKey, model }) {
-  localStorage.setItem(KEY, JSON.stringify({ apiKey: (apiKey || '').trim(), model: (model || '').trim() || DEFAULT_MODEL }));
+export function setGeminiConfig({ apiKey, model, thinkingLevel }) {
+  const prev = getGeminiConfig();
+  localStorage.setItem(KEY, JSON.stringify({
+    apiKey: apiKey !== undefined ? (apiKey || '').trim() : prev.apiKey,
+    model: model !== undefined ? ((model || '').trim() || DEFAULT_MODEL) : prev.model,
+    thinkingLevel: thinkingLevel !== undefined ? normThinkingLevel(thinkingLevel) : prev.thinkingLevel,
+  }));
 }
 
 const PROMPT = `你是一名资深运动康复治疗师/物理治疗师。
 说明：本请求仅用于运动康复教学与体态评估演示。所附图像为中性人体体态或动作定格画面（已叠加 MediaPipe 骨骼关键点与角度标注）。请完全忽略受试者的外貌、体态评价与着装因素，仅基于解剖力线、关节相对位置以及下方传入的角度测量 JSON 数据进行客观、谨慎的生物力学分析。
 
 数据说明：
-- 单位为度（°）或百分比（% / %H）；左右均指受试者解剖学左右；
+- 单位为度（°）或百分比（% / %H / %髋宽）；左右均指受试者解剖学左右；
 - stats 为视频播放期间各指标的 min / avg / max；若某指标为 null，表示该帧因遮挡或角度不佳未测得，请在 limitations 中说明而不要编造数值。
 
 强制要求：
-1) 所有 JSON 字段的值必须全部使用简体中文（专有名词如 CVA、FPPA、L/R 仅可在中文说明中括号附注），严禁输出英文占位符、无意义短句或与体态分析无关的文案；
+1) 除 tight_muscles / weak_muscles 的 name_en（英文解剖名）和 ipa_us（美式音标 IPA）外，其余所有 JSON 字段的值必须全部使用简体中文，严禁输出英文占位符、无意义短句或与体态分析无关的文案；
 2) summary：2-4 句简体中文总体观察；
 3) compensations：可能的代偿模式，每条必须引用 JSON 中的具体数值作为依据；
-4) tight_muscles / weak_muscles：可能过紧/过度活跃与可能偏弱/抑制的肌群，confidence 只能填 "高"、"中" 或 "低"；
+4) tight_muscles / weak_muscles：可能过紧/过度活跃与可能偏弱/抑制的肌群，每项必须给出：
+   - muscle：简体中文肌群名（如“上斜方肌”）；
+   - name_en：标准英文解剖学名（如“Upper Trapezius”）；
+   - ipa_us：该英文解剖名的美式国际音标（如“/ˈʌp.ər trəˈpiː.zi.əs/”）；
+   - reason：简体中文简要原因说明（注明仅作学习与康复参考，不构成医疗诊断）；
+   - confidence：仅能填 "高"、"中" 或 "低"；
 5) suggestions：3-5 条针对性的纠正训练或复测建议；
 6) limitations：指出拍摄角度、遮挡、2D 投影误差或缺失指标导致的测量局限；
-7) disclaimer：简体中文非医疗诊断免责声明（结论仅作运动康复教学与训练参考，不构成医疗诊断）。
+7) disclaimer：简体中文非医疗诊断免责声明（结论仅作运动康复教学与学习参考，不构成医疗诊断）。
 
 测量数据如下：
 `;
@@ -37,6 +59,15 @@ const arrObj = (properties, required, description) => ({
   description,
   items: { type: 'OBJECT', properties, required },
 });
+
+const MUSCLE_PROPS = {
+  muscle: str('肌群中文名称（简体中文，如“上斜方肌”）'),
+  name_en: str('标准英文解剖学名称（如“Upper Trapezius”）'),
+  ipa_us: str('英文解剖学名称的美式国际音标 IPA（如“/ˈʌp.ər trəˈpiː.zi.əs/”）'),
+  reason: str('简体中文简要原因说明，注明仅作学习参考、非医疗诊断'),
+  confidence: conf(),
+};
+const MUSCLE_REQ = ['muscle', 'name_en', 'ipa_us', 'reason', 'confidence'];
 
 const SCHEMA = {
   type: 'OBJECT',
@@ -50,24 +81,8 @@ const SCHEMA = {
       ['pattern', 'evidence'],
       '可能的代偿模式列表',
     ),
-    tight_muscles: arrObj(
-      {
-        muscle: str('肌群名称（简体中文）'),
-        reason: str('推测原因与生物力学依据（简体中文）'),
-        confidence: conf(),
-      },
-      ['muscle', 'reason', 'confidence'],
-      '可能过紧/过度活跃的肌群',
-    ),
-    weak_muscles: arrObj(
-      {
-        muscle: str('肌群名称（简体中文）'),
-        reason: str('推测原因与生物力学依据（简体中文）'),
-        confidence: conf(),
-      },
-      ['muscle', 'reason', 'confidence'],
-      '可能偏弱/抑制的肌群',
-    ),
+    tight_muscles: arrObj(MUSCLE_PROPS, MUSCLE_REQ, '可能过紧/过度活跃的肌群（含英文解剖名与美式音标）'),
+    weak_muscles: arrObj(MUSCLE_PROPS, MUSCLE_REQ, '可能偏弱/抑制的肌群（含英文解剖名与美式音标）'),
     suggestions: { type: 'ARRAY', description: '3-5条针对性纠正训练或复测建议（简体中文）', items: str('单条建议（简体中文）') },
     limitations: { type: 'ARRAY', description: '拍摄角度、遮挡或2D投影误差等测量局限（简体中文）', items: str('单条测量局限（简体中文）') },
     disclaimer: str('非医疗诊断免责声明（简体中文）'),
@@ -75,8 +90,7 @@ const SCHEMA = {
   required: ['summary', 'compensations', 'tight_muscles', 'weak_muscles', 'suggestions', 'limitations', 'disclaimer'],
 };
 
-const MAX_OUTPUT_TOKENS = 4096;
-const DEFAULT_THINKING_LEVEL = 'LOW';
+const MAX_TOKENS_BY_LEVEL = { LOW: 4096, MEDIUM: 6144, HIGH: 8192 };
 const FALLBACK_THINKING_BUDGET = 1024;
 const CJK_RE = /[\u4e00-\u9fff]/;
 const LATIN_WORD_RE = /[A-Za-z]{2,}/;
@@ -96,38 +110,45 @@ export function detectAbnormalFields(json) {
   const issues = [];
   if (!json || typeof json !== 'object' || Array.isArray(json)) return issues;
 
-  const checkStr = (path, val) => {
+  const checkZh = (path, val) => {
     if (isAbnormalEnglishText(val)) {
       const sample = String(val).trim().slice(0, 120);
       issues.push(`字段 ${path} 出现异常英文/占位文本：“${sample}”`);
+    }
+  };
+  const checkPlaceholderOnly = (path, val) => {
+    if (typeof val === 'string' && PLACEHOLDER_RE.test(val.trim())) {
+      issues.push(`字段 ${path} 出现异常占位文本：“${val.trim().slice(0, 120)}”`);
     }
   };
 
   if (typeof json.summary !== 'string' || !json.summary.trim()) {
     issues.push('字段 summary 为空');
   } else {
-    checkStr('summary', json.summary);
+    checkZh('summary', json.summary);
   }
-  checkStr('disclaimer', json.disclaimer);
+  checkZh('disclaimer', json.disclaimer);
 
   if (Array.isArray(json.compensations)) {
     json.compensations.forEach((r, i) => {
-      checkStr(`compensations[${i}].pattern`, r?.pattern);
-      checkStr(`compensations[${i}].evidence`, r?.evidence);
+      checkZh(`compensations[${i}].pattern`, r?.pattern);
+      checkZh(`compensations[${i}].evidence`, r?.evidence);
     });
   }
   for (const k of ['tight_muscles', 'weak_muscles']) {
     if (Array.isArray(json[k])) {
       json[k].forEach((r, i) => {
-        checkStr(`${k}[${i}].muscle`, r?.muscle);
-        checkStr(`${k}[${i}].reason`, r?.reason);
-        checkStr(`${k}[${i}].confidence`, r?.confidence);
+        checkZh(`${k}[${i}].muscle`, r?.muscle);
+        checkPlaceholderOnly(`${k}[${i}].name_en`, r?.name_en);
+        checkPlaceholderOnly(`${k}[${i}].ipa_us`, r?.ipa_us);
+        checkZh(`${k}[${i}].reason`, r?.reason);
+        checkZh(`${k}[${i}].confidence`, r?.confidence);
       });
     }
   }
   for (const k of ['suggestions', 'limitations']) {
     if (Array.isArray(json[k])) {
-      json[k].forEach((s, i) => checkStr(`${k}[${i}]`, s));
+      json[k].forEach((s, i) => checkZh(`${k}[${i}]`, s));
     }
   }
   return issues;
@@ -245,7 +266,7 @@ function isThinkingConfigError(res, data) {
  * @returns {Promise<{json: object|null, raw: string, warnings: string[], meta: object}>}
  */
 export async function analyzeWithGemini({ imageDataUrl, payload, signal }) {
-  const { apiKey, model } = getGeminiConfig();
+  const { apiKey, model, thinkingLevel } = getGeminiConfig();
   if (!apiKey) throw new Error('请先在 ⚙ 设置中填写 Gemini API Key。');
   const name = model.replace(/^models\//, '');
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(name)}:generateContent`;
@@ -256,19 +277,20 @@ export async function analyzeWithGemini({ imageDataUrl, payload, signal }) {
       { inlineData: { mimeType: 'image/jpeg', data: imageDataUrl.split(',')[1] } },
     ],
   }];
+  const level = normThinkingLevel(thinkingLevel);
   const baseGenConfig = {
     temperature: 0.3,
-    maxOutputTokens: MAX_OUTPUT_TOKENS,
+    maxOutputTokens: MAX_TOKENS_BY_LEVEL[level] || 6144,
     responseMimeType: 'application/json',
     responseSchema: SCHEMA,
   };
 
-  let thinkingMode = `thinkingLevel:${DEFAULT_THINKING_LEVEL}`;
+  let thinkingMode = `thinkingLevel:${level}`;
   let { res, data } = await postGenerateContent({
     url,
     apiKey,
     contents,
-    generationConfig: { ...baseGenConfig, thinkingConfig: { thinkingLevel: DEFAULT_THINKING_LEVEL } },
+    generationConfig: { ...baseGenConfig, thinkingConfig: { thinkingLevel: level } },
     signal,
   });
 
@@ -349,32 +371,63 @@ function renderDiagnosticsHTML({ meta = {}, warnings = [], raw = '' }) {
   </div>`;
 }
 
+function fmtMuscleHTML(r) {
+  const en = r?.name_en ? ` <span class="mus-en">${esc(r.name_en)}</span>` : '';
+  const ipa = r?.ipa_us ? ` <code class="mus-ipa">${esc(r.ipa_us)}</code>` : '';
+  const cf = r?.confidence ? `<span class="mus-conf">（${esc(r.confidence)}）</span>` : '';
+  return `<b>${esc(r?.muscle)}</b>${en}${ipa}${cf}：${esc(r?.reason)}`;
+}
+
+function fmtMuscleLine(r) {
+  const cols = [r?.muscle || ''];
+  if (r?.name_en) cols.push(r.name_en);
+  if (r?.ipa_us) cols.push(r.ipa_us);
+  const head = cols.filter(Boolean).join(' | ');
+  const cf = r?.confidence ? `（置信度：${r.confidence}）` : '';
+  return `- ${head}${cf}${r?.reason ? ` — ${r.reason}` : ''}`;
+}
+
 export function renderGeminiHTML(res) {
   const { json, raw = '', meta = {}, warnings = [] } = res || {};
   const diag = (!json || warnings.length > 0) ? renderDiagnosticsHTML({ meta, warnings, raw }) : '';
   if (!json) return diag || `<pre>${esc(raw)}</pre>`;
   const list = (title, rows, fn) => (Array.isArray(rows) && rows.length ? `<h3>${title}</h3><ul>${rows.map((r) => `<li>${fn(r)}</li>`).join('')}</ul>` : '');
-  const mus = (r) => `<b>${esc(r?.muscle)}</b>${r?.confidence ? `（${esc(r.confidence)}）` : ''}：${esc(r?.reason)}`;
   return diag
     + `<h3>总结 Summary</h3><p>${esc(json.summary)}</p>`
     + list('代偿模式 Compensations', json.compensations, (r) => `<b>${esc(r?.pattern)}</b>：${esc(r?.evidence)}`)
-    + list('可能过紧 / 过度活跃 Tight', json.tight_muscles, mus)
-    + list('可能偏弱 / 抑制 Weak', json.weak_muscles, mus)
+    + list('可能过紧 / 过度活跃 Tight', json.tight_muscles, fmtMuscleHTML)
+    + list('可能偏弱 / 抑制 Weak', json.weak_muscles, fmtMuscleHTML)
     + list('训练与复测建议 Suggestions', json.suggestions, esc)
     + list('测量局限 Limitations', json.limitations, esc)
     + `<p class="muted small">${esc(json.disclaimer)}</p>`;
+}
+
+export function geminiMusclesToText(res) {
+  const json = res?.json;
+  if (!json) return '';
+  const tight = Array.isArray(json.tight_muscles) ? json.tight_muscles : [];
+  const weak = Array.isArray(json.weak_muscles) ? json.weak_muscles : [];
+  if (!tight.length && !weak.length) return '';
+  const lines = [];
+  if (tight.length) {
+    lines.push('【可能过紧 / 过度活跃 Tight】', ...tight.map(fmtMuscleLine), '');
+  }
+  if (weak.length) {
+    lines.push('【可能偏弱 / 抑制 Weak】', ...weak.map(fmtMuscleLine), '');
+  }
+  lines.push('注：以上肌群与解剖名称/音标仅作运动康复学习与训练参考，不构成医疗诊断。');
+  return lines.join('\n').trim();
 }
 
 export function geminiToText(res) {
   const { json, raw = '', meta = {}, warnings = [] } = res || {};
   const lines = [];
   if (json) {
-    const m = (r) => `- ${r?.muscle || ''}${r?.confidence ? `（${r.confidence}）` : ''}：${r?.reason || ''}`;
     lines.push(
       '## 总结', json.summary || '',
       '## 代偿模式', ...(Array.isArray(json.compensations) ? json.compensations : []).map((r) => `- ${r?.pattern || ''}：${r?.evidence || ''}`),
-      '## 可能过紧', ...(Array.isArray(json.tight_muscles) ? json.tight_muscles : []).map(m),
-      '## 可能偏弱', ...(Array.isArray(json.weak_muscles) ? json.weak_muscles : []).map(m),
+      '## 可能过紧 / 过度活跃', ...(Array.isArray(json.tight_muscles) ? json.tight_muscles : []).map(fmtMuscleLine),
+      '## 可能偏弱 / 抑制', ...(Array.isArray(json.weak_muscles) ? json.weak_muscles : []).map(fmtMuscleLine),
       '## 建议', ...(Array.isArray(json.suggestions) ? json.suggestions : []).map((s) => `- ${s}`),
       '## 局限', ...(Array.isArray(json.limitations) ? json.limitations : []).map((s) => `- ${s}`),
       json.disclaimer || '',

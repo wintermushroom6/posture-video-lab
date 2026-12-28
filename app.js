@@ -1,6 +1,9 @@
-// app.js — 视频导入/播放控制/姿态检测循环/定格记录/导出/设置
+// app.js — 视频导入/播放控制/姿态检测与滤波循环/整段扫描曲线/定格记录与双图对比/导出/设置/PWA更新
 import { MODES, analyze, drawOverlay, drawCrosshair, StatsTracker, fmtItem } from './angles.js';
-import { getGeminiConfig, setGeminiConfig, analyzeWithGemini, renderGeminiHTML, geminiToText } from './gemini.js';
+import { MODEL_PRESETS, getGeminiConfig, setGeminiConfig, analyzeWithGemini, renderGeminiHTML, geminiToText, geminiMusclesToText } from './gemini.js';
+import { FILTER_MODES, PoseSmoother } from './filter.js';
+import { scanVideo, getChartGroups, renderScanChartSVG, renderExtremaHTML, fmtTime } from './chart.js';
+import { renderCompareHTML, compareToText } from './compare.js';
 
 // —— MediaPipe 资源（版本需与 .github/workflows/deploy.yml 中 MP_VERSION 一致）——
 const MP_VERSION = '0.10.14';
@@ -14,7 +17,10 @@ const $ = (s) => document.querySelector(s);
 const video = $('#video'), canvas = $('#overlay'), ctx = canvas.getContext('2d'), stage = $('#stage');
 const SKEY = 'pvl.settings', RKEY = 'pvl.records';
 const safeJSON = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
-const settings = Object.assign({ source: 'local', fps: 30, cross: false, mode: 'sideStatic', rate: 1 }, safeJSON(localStorage.getItem(SKEY), {}));
+const settings = Object.assign(
+  { source: 'local', fps: 30, cross: false, mode: 'sideStatic', rate: 1, filter: 'light', scanInterval: 0.15 },
+  safeJSON(localStorage.getItem(SKEY), {}),
+);
 const saveSettings = () => localStorage.setItem(SKEY, JSON.stringify(settings));
 const abs = (u) => new URL(u, location.href).href;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -23,7 +29,18 @@ const modeName = (id) => { const m = modeInfo(id); return `${m.zh} ${m.en}`; };
 
 let landmarker = null, initToken = 0, pose = null, result = null, lastVideoTime = -1, lastTs = 0;
 let objectURL = null, fileName = '', dragging = false, needDraw = true, lastAI = null;
+let scanning = false, scanAbort = null, scanData = null, scanGroupId = null;
+let pickedIds = [], cmpPair = null;
 const stats = new StatsTracker();
+const smoother = new PoseSmoother(settings.filter);
+
+/** 严格单调递增时间戳（供主循环与整段扫描共用，避免 seek 回退导致 MediaPipe VIDEO 模式报错） */
+function nextDetectTs() {
+  let ts = performance.now();
+  if (ts <= lastTs) ts = lastTs + 1;
+  lastTs = ts;
+  return ts;
+}
 
 // ———————————————— UI helpers ————————————————
 function setStatus(t, cls = '') { const el = $('#status'); el.textContent = t; el.className = 'status ' + cls; }
@@ -36,7 +53,7 @@ function confirmDialog(msg) {
     d.showModal();
   });
 }
-const fmtT = (t) => { t = Math.max(0, t || 0); const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`; };
+const fmtT = fmtTime;
 
 // ———————————————— MediaPipe 初始化（本地优先，GPU→CPU 回退）————————————————
 async function probe(url) {
@@ -45,7 +62,7 @@ async function probe(url) {
 async function initPose() {
   const token = ++initToken;
   try { landmarker?.close(); } catch { /* ignore */ }
-  landmarker = null; pose = null; result = null; renderMetrics();
+  landmarker = null; pose = null; result = null; smoother.reset(); renderMetrics();
   const src = SOURCES[settings.source] || SOURCES.local;
   setStatus(settings.source === 'cdn' ? '加载 CDN 模型…' : '加载本地模型…');
   if (settings.source === 'local') {
@@ -67,7 +84,7 @@ async function initPose() {
     let lm, delegate = 'GPU';
     try { lm = await make('GPU'); } catch (e) { console.warn('GPU delegate failed, fallback CPU', e); delegate = 'CPU'; lm = await make('CPU'); }
     if (token !== initToken) { lm.close(); return; }
-    landmarker = lm; lastVideoTime = -1;
+    landmarker = lm; lastVideoTime = -1; smoother.reset();
     setStatus(`模型就绪 · ${delegate}`, 'ok');
     renderMetrics();
   } catch (e) {
@@ -110,17 +127,21 @@ function recompute() {
 }
 function loop() {
   requestAnimationFrame(loop);
-  if (!dragging && video.duration) {
+  if (!scanning && !dragging && video.duration) {
     $('#seek').value = String(Math.round((video.currentTime / video.duration) * 1000));
     $('#tCur').textContent = fmtT(video.currentTime);
   }
-  if (landmarker && video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
-    lastVideoTime = video.currentTime;
-    let ts = performance.now(); if (ts <= lastTs) ts = lastTs + 1; lastTs = ts; // 时间戳须单调递增（回拖也安全）
+  if (!scanning && landmarker && video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
+    const prevT = lastVideoTime;
+    const curT = video.currentTime;
+    lastVideoTime = curT;
+    const isContinuous = !video.paused && !dragging && prevT >= 0 && curT > prevT;
+    let rawPose = null;
     try {
-      const r = landmarker.detectForVideo(video, ts);
-      pose = r.landmarks?.[0] || null;
-    } catch (e) { console.warn(e); pose = null; }
+      const r = landmarker.detectForVideo(video, nextDetectTs());
+      rawPose = r.landmarks?.[0] || null;
+    } catch (e) { console.warn(e); rawPose = null; }
+    pose = smoother.apply(rawPose, curT, isContinuous);
     recompute();
     if (result) stats.push(result);
   }
@@ -152,11 +173,12 @@ function renderMetrics() {
 // ———————————————— 视频导入 ————————————————
 $('#fileInput').addEventListener('change', (e) => {
   const f = e.target.files?.[0]; if (!f) return;
+  if (scanning) scanAbort?.abort();
   if (objectURL) URL.revokeObjectURL(objectURL);
   objectURL = URL.createObjectURL(f); fileName = f.name;
   video.src = objectURL; video.load();
   $('#emptyHint').hidden = true;
-  stats.reset(); pose = null; result = null; lastVideoTime = -1; renderMetrics();
+  stats.reset(); smoother.reset(); scanData = null; pose = null; result = null; lastVideoTime = -1; renderMetrics();
   e.target.value = '';
 });
 video.addEventListener('loadedmetadata', () => {
@@ -167,17 +189,29 @@ video.addEventListener('loadedmetadata', () => {
 });
 video.addEventListener('error', () => toast('视频无法解码（建议使用 H.264 MP4 或手机原生录制格式）'));
 video.addEventListener('play', () => ($('#btnPlay').textContent = '❚❚'));
-video.addEventListener('pause', () => ($('#btnPlay').textContent = '▶'));
-video.addEventListener('ended', () => ($('#btnPlay').textContent = '▶'));
+video.addEventListener('pause', () => { $('#btnPlay').textContent = '▶'; smoother.reset(); });
+video.addEventListener('ended', () => { $('#btnPlay').textContent = '▶'; smoother.reset(); });
 
-// ———————————————— 播放控制 ————————————————
+// ———————————————— 播放控制与滤波开关 ————————————————
 $('#btnPlay').onclick = () => {
   if (!video.src) return $('#fileInput').click();
   if (video.paused || video.ended) video.play().catch((e) => toast('播放失败：' + e.message)); else video.pause();
 };
+function jumpToTime(t, label = '') {
+  if (!video.duration) return;
+  video.pause();
+  smoother.reset();
+  const clamped = Math.min(video.duration, Math.max(0, t));
+  video.currentTime = clamped;
+  lastVideoTime = -1;
+  $('#tCur').textContent = fmtT(clamped);
+  $('#seek').value = String(Math.round((clamped / video.duration) * 1000));
+  if (label) toast(`已跳至 ${fmtT(clamped)}（${label}），可点「扫描曲线」返回曲线`, 4000);
+}
 const step = (dir) => {
   if (!video.duration) return;
   video.pause();
+  smoother.reset();
   video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + dir / (settings.fps || 30)));
 };
 $('#btnPrev').onclick = () => step(-1);
@@ -185,10 +219,11 @@ $('#btnNext').onclick = () => step(1);
 const seek = $('#seek');
 seek.addEventListener('input', () => {
   dragging = true;
+  smoother.reset();
   if (video.duration) { video.currentTime = (seek.value / 1000) * video.duration; $('#tCur').textContent = fmtT(video.currentTime); }
 });
-seek.addEventListener('change', () => (dragging = false));
-seek.addEventListener('pointerup', () => (dragging = false));
+seek.addEventListener('change', () => { dragging = false; smoother.reset(); });
+seek.addEventListener('pointerup', () => { dragging = false; smoother.reset(); });
 
 function syncRateButtons() {
   document.querySelectorAll('#speeds [data-rate]').forEach((b) => b.classList.toggle('on', +b.dataset.rate === settings.rate));
@@ -199,10 +234,160 @@ document.querySelectorAll('#speeds [data-rate]').forEach((b) => (b.onclick = () 
 }));
 $('#btnCross').onclick = () => { settings.cross = !settings.cross; saveSettings(); syncRateButtons(); needDraw = true; };
 
+function syncFilterButton() {
+  const fm = FILTER_MODES.find((f) => f.id === settings.filter) || FILTER_MODES[1];
+  settings.filter = fm.id;
+  smoother.setMode(fm.id);
+  const btn = $('#btnFilter');
+  btn.innerHTML = `滤波:${esc(fm.zh)}<small>${esc(fm.en)}</small>`;
+  btn.classList.toggle('on', fm.id !== 'off');
+}
+$('#btnFilter').onclick = () => {
+  const idx = FILTER_MODES.findIndex((f) => f.id === settings.filter);
+  const next = FILTER_MODES[(idx + 1) % FILTER_MODES.length];
+  settings.filter = next.id;
+  saveSettings();
+  syncFilterButton();
+  toast(`关键点平滑滤波：${next.zh}（仅连续播放生效）`);
+};
+
 const modeSel = $('#mode');
 modeSel.innerHTML = MODES.map((m, i) => `<option value="${m.id}">${i + 1}. ${m.zh} · ${m.en}</option>`).join('');
 modeSel.value = settings.mode;
-modeSel.onchange = () => { settings.mode = modeSel.value; saveSettings(); stats.reset(); recompute(); };
+modeSel.onchange = () => {
+  settings.mode = modeSel.value; saveSettings();
+  stats.reset(); smoother.reset(); scanData = null; recompute();
+};
+
+// ———————————————— 整段视频扫描与角度曲线 ————————————————
+function renderScanView() {
+  const tabsEl = $('#scanTabs');
+  const chartEl = $('#scanChart');
+  const extEl = $('#scanExtrema');
+  if (!scanData || scanData.mode !== settings.mode) {
+    tabsEl.innerHTML = '';
+    chartEl.innerHTML = '<p class="muted small">点击「开始扫描」遍历整段视频，自动绘制关键角度/偏移曲线并标出极值帧。</p>';
+    extEl.innerHTML = '';
+    return;
+  }
+  const groups = getChartGroups(scanData.mode);
+  if (!groups.some((g) => g.id === scanGroupId)) scanGroupId = groups[0].id;
+  tabsEl.innerHTML = groups.map((g) => `<button type="button" class="scan-tab${g.id === scanGroupId ? ' on' : ''}" data-group="${esc(g.id)}">${esc(g.label)}</button>`).join('');
+  chartEl.innerHTML = renderScanChartSVG(scanData, scanGroupId, video.currentTime);
+  extEl.innerHTML = renderExtremaHTML(scanData.extrema);
+}
+
+function setScanningUI(active) {
+  scanning = active;
+  $('#btnScanStart').disabled = active;
+  $('#scanInterval').disabled = active;
+  $('#btnScanCancel').hidden = !active;
+  $('#scanProgWrap').hidden = !active;
+}
+
+$('#btnScan').onclick = () => {
+  if (!video.src || !video.duration) return toast('请先导入视频');
+  if (!landmarker) return toast('模型尚未就绪，请稍候');
+  $('#scanModeLbl').textContent = modeName(settings.mode);
+  $('#scanInterval').value = String(settings.scanInterval || 0.15);
+  renderScanView();
+  $('#dlgScan').showModal();
+};
+
+$('#scanInterval').onchange = () => {
+  settings.scanInterval = +$('#scanInterval').value || 0.15;
+  saveSettings();
+};
+
+$('#btnScanStart').onclick = async () => {
+  if (scanning) return;
+  if (!video.src || !video.duration) return toast('请先导入视频');
+  if (!landmarker) return toast('模型尚未就绪');
+  const interval = +$('#scanInterval').value || 0.15;
+  settings.scanInterval = interval; saveSettings();
+  scanAbort = new AbortController();
+  setScanningUI(true);
+  $('#scanProg').value = 0;
+  $('#scanProgTxt').textContent = '准备扫描…';
+  try {
+    const res = await scanVideo({
+      video,
+      landmarker,
+      mode: settings.mode,
+      interval,
+      filterMode: settings.filter,
+      getNextTs: nextDetectTs,
+      analyzeFn: analyze,
+      signal: scanAbort.signal,
+      onProgress: (done, total, t) => {
+        const pct = Math.round((done / total) * 100);
+        $('#scanProg').value = pct;
+        $('#scanProgTxt').textContent = `${pct}%（${done}/${total} · ${fmtT(t)}）`;
+      },
+    });
+    scanData = { ...res, fileName };
+    scanGroupId = getChartGroups(settings.mode)[0].id;
+    renderScanView();
+    toast(`扫描完成：共 ${res.samples.length} 帧`);
+  } catch (e) {
+    if (e?.name === 'AbortError') toast('已取消扫描');
+    else toast(`扫描失败：${e?.message || e}`);
+  } finally {
+    scanAbort = null;
+    setScanningUI(false);
+    smoother.reset();
+    lastVideoTime = -1;
+  }
+};
+
+$('#btnScanCancel').onclick = () => scanAbort?.abort();
+$('#btnScanClose').onclick = () => $('#dlgScan').close();
+$('#dlgScan').addEventListener('close', () => { if (scanning) scanAbort?.abort(); });
+
+$('#scanTabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-group]');
+  if (!btn || !scanData) return;
+  scanGroupId = btn.dataset.group;
+  renderScanView();
+});
+
+$('#scanChart').addEventListener('click', (e) => {
+  if (!scanData?.samples?.length) return;
+  const pt = e.target.closest('[data-time]');
+  let targetT = pt ? Number(pt.dataset.time) : NaN;
+  if (!Number.isFinite(targetT)) {
+    const svg = e.target.closest('svg.chart-svg');
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const vbW = 600;
+    const padL = Number(svg.dataset.padL) || 46;
+    const plotW = Number(svg.dataset.plotW) || 538;
+    const maxT = Number(svg.dataset.maxT) || video.duration || 1;
+    const svgX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * vbW;
+    const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+    const approxT = frac * maxT;
+    let nearest = scanData.samples[0];
+    let bestD = Infinity;
+    for (const s of scanData.samples) {
+      const d = Math.abs(s.t - approxT);
+      if (d < bestD) { bestD = d; nearest = s; }
+    }
+    targetT = nearest.t;
+  }
+  if (!Number.isFinite(targetT)) return;
+  $('#dlgScan').close();
+  jumpToTime(targetT, '曲线选点');
+});
+
+$('#scanExtrema').addEventListener('click', (e) => {
+  const btn = e.target.closest('.extrema-btn[data-time]');
+  if (!btn) return;
+  const t = Number(btn.dataset.time);
+  const label = btn.querySelector('b')?.textContent || '极值帧';
+  if (btn.dataset.group) scanGroupId = btn.dataset.group;
+  $('#dlgScan').close();
+  jumpToTime(t, label);
+});
 
 // ———————————————— 合成图 / 定格记录 ————————————————
 function composeFrame(maxSide) {
@@ -240,25 +425,50 @@ $('#btnSnap').onclick = () => {
   }
 };
 
-// ———————————————— 记录面板 ————————————————
+// ———————————————— 记录面板与双图对比 ————————————————
 const itemValue = (i) => fmtItem({ ...i, value: i.value ?? NaN });
+function syncCompareBtn() {
+  const btn = $('#btnRecCompare');
+  btn.disabled = pickedIds.length !== 2;
+  btn.textContent = `双图对比 (${pickedIds.length}/2)`;
+}
 function renderRecords() {
   const list = loadRecords();
+  const validSet = new Set(list.map((r) => r.id));
+  pickedIds = pickedIds.filter((id) => validSet.has(id));
+  syncCompareBtn();
   const kb = Math.round(((localStorage.getItem(RKEY) || '').length * 2) / 1024);
   $('#recCount').textContent = `${list.length} 条 · 约 ${kb} KB`;
-  $('#recList').innerHTML = list.length ? list.map((r) => `
-    <article class="rec" data-id="${esc(r.id)}">
+  $('#recList').innerHTML = list.length ? list.map((r) => {
+    const picked = pickedIds.includes(r.id);
+    return `
+    <article class="rec${picked ? ' picked' : ''}" data-id="${esc(r.id)}">
       <img src="${r.img}" alt="定格图">
       <div class="info">
+        <label class="rec-chk"><input type="checkbox" data-act="pick"${picked ? ' checked' : ''}><span>${picked ? '已选对比' : '勾选对比'}</span></label>
         <b>${esc(r.modeName)}</b>
         <span>${esc(new Date(r.createdAt).toLocaleString())} · 视频 ${fmtT(r.videoTime)}</span>
         <span class="mini">${r.items.slice(0, 3).map((i) => `${esc(i.zh)} ${esc(itemValue(i))}`).join(' / ') || '无角度数据'}</span>
-        <div class="btns"><button data-act="dl">下载图</button><button data-act="ai">AI 解读</button><button data-act="del" class="danger">删除</button></div>
+        <div class="btns"><button type="button" data-act="dl">下载图</button><button type="button" data-act="ai">AI 解读</button><button type="button" data-act="del" class="danger">删除</button></div>
       </div>
-    </article>`).join('') : '<p class="muted">暂无记录。播放到关键帧后点「定格记录」。</p>';
+    </article>`;
+  }).join('') : '<p class="muted">暂无记录。播放到关键帧后点「定格记录」。</p>';
 }
 $('#btnRecords').onclick = () => { renderRecords(); $('#dlgRecords').showModal(); };
 $('#btnRecClose').onclick = () => $('#dlgRecords').close();
+$('#recList').addEventListener('change', (e) => {
+  const chk = e.target.closest('input[data-act="pick"]');
+  if (!chk) return;
+  const id = chk.closest('.rec').dataset.id;
+  if (chk.checked) {
+    pickedIds = pickedIds.filter((x) => x !== id);
+    pickedIds.push(id);
+    if (pickedIds.length > 2) pickedIds.shift();
+  } else {
+    pickedIds = pickedIds.filter((x) => x !== id);
+  }
+  renderRecords();
+});
 $('#recList').addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-act]'); if (!btn) return;
   const id = btn.closest('.rec').dataset.id;
@@ -269,9 +479,27 @@ $('#recList').addEventListener('click', async (e) => {
     saveRecords(list.filter((r) => r.id !== id)); renderRecords();
   }
 });
+$('#btnRecCompare').onclick = () => {
+  if (pickedIds.length !== 2) return toast('请先勾选 2 条记录');
+  const list = loadRecords();
+  const pair = pickedIds.map((id) => list.find((r) => r.id === id)).filter(Boolean);
+  if (pair.length !== 2) return toast('所选记录已失效，请重新勾选');
+  // 按创建时间升序排列：A = 较早记录（前），B = 较晚记录（后）
+  pair.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  cmpPair = pair;
+  $('#cmpOut').innerHTML = renderCompareHTML(pair[0], pair[1]);
+  $('#dlgCompare').showModal();
+};
+$('#btnCmpClose').onclick = () => $('#dlgCompare').close();
+$('#btnCmpCopy').onclick = async () => {
+  if (!cmpPair) return;
+  try { await navigator.clipboard.writeText(compareToText(cmpPair[0], cmpPair[1])); toast('对比报告已复制'); } catch { toast('复制失败'); }
+};
 async function clearAll() {
   if (!loadRecords().length) return toast('没有记录');
-  if (await confirmDialog('确定清空全部定格记录？建议先导出。此操作不可恢复。')) { localStorage.removeItem(RKEY); renderRecords(); toast('已清空'); }
+  if (await confirmDialog('确定清空全部定格记录？建议先导出。此操作不可恢复。')) {
+    localStorage.removeItem(RKEY); pickedIds = []; renderRecords(); toast('已清空');
+  }
 }
 $('#btnRecClear').onclick = clearAll;
 $('#btnClearAll').onclick = clearAll;
@@ -348,7 +576,13 @@ $('#btnAIClose').onclick = () => $('#dlgAI').close();
 $('#dlgAI').addEventListener('close', () => { aiAbort?.abort(); aiAbort = null; });
 $('#btnAICopy').onclick = async () => {
   if (!lastAI) return;
-  try { await navigator.clipboard.writeText(geminiToText(lastAI)); toast('已复制'); } catch { toast('复制失败'); }
+  try { await navigator.clipboard.writeText(geminiToText(lastAI)); toast('已复制全文'); } catch { toast('复制失败'); }
+};
+$('#btnAICopyMuscles').onclick = async () => {
+  if (!lastAI) return;
+  const text = geminiMusclesToText(lastAI);
+  if (!text) return toast('当前结果暂无肌群清单');
+  try { await navigator.clipboard.writeText(text); toast('已复制肌群清单'); } catch { toast('复制失败'); }
 };
 
 // ———————————————— 设置 ————————————————
@@ -359,22 +593,38 @@ function setKeyVisible(show) {
   btn.setAttribute('aria-pressed', String(show));
   btn.setAttribute('aria-label', show ? '隐藏 API Key' : '显示 API Key');
 }
+function syncModelPreset(modelName) {
+  const m = (modelName || '').trim();
+  $('#setModelPreset').value = MODEL_PRESETS.includes(m) ? m : '__custom__';
+}
 function openSettings() {
   const g = getGeminiConfig();
   $('#setSource').value = settings.source; $('#setFps').value = settings.fps;
   $('#setKey').value = g.apiKey; $('#setModel').value = g.model;
+  syncModelPreset(g.model);
+  $('#setThinking').value = g.thinkingLevel;
   setKeyVisible(false);
   $('#dlgSettings').returnValue = '';
   $('#dlgSettings').showModal();
 }
 $('#btnSettings').onclick = openSettings;
 $('#btnToggleKey').onclick = () => setKeyVisible($('#setKey').classList.contains('masked'));
+$('#setModelPreset').onchange = () => {
+  const v = $('#setModelPreset').value;
+  if (v !== '__custom__') $('#setModel').value = v;
+  else $('#setModel').focus();
+};
+$('#setModel').oninput = () => syncModelPreset($('#setModel').value);
 $('#btnCancelSettings').onclick = () => $('#dlgSettings').close('cancel');
 $('#btnSaveSettings').onclick = () => $('#dlgSettings').close('save');
 $('#dlgSettings').addEventListener('close', () => {
   setKeyVisible(false);
   if ($('#dlgSettings').returnValue !== 'save') return;
-  setGeminiConfig({ apiKey: $('#setKey').value, model: $('#setModel').value });
+  setGeminiConfig({
+    apiKey: $('#setKey').value,
+    model: $('#setModel').value,
+    thinkingLevel: $('#setThinking').value,
+  });
   settings.fps = Math.min(240, Math.max(10, +$('#setFps').value || 30));
   const changed = $('#setSource').value !== settings.source;
   settings.source = $('#setSource').value; saveSettings();
@@ -382,21 +632,45 @@ $('#dlgSettings').addEventListener('close', () => {
   if (changed) initPose();
 });
 $('#btnClearKey').onclick = async () => {
-  if (await confirmDialog('确定清除本机保存的 Gemini API Key？')) { setGeminiConfig({ apiKey: '', model: $('#setModel').value }); $('#setKey').value = ''; toast('已清除'); }
+  if (await confirmDialog('确定清除本机保存的 Gemini API Key？')) {
+    setGeminiConfig({ apiKey: '', model: $('#setModel').value, thinkingLevel: $('#setThinking').value });
+    $('#setKey').value = '';
+    toast('已清除');
+  }
 };
 
-// ———————————————— PWA ————————————————
+// ———————————————— PWA 与底部更新提示条 ————————————————
+let waitingSW = null, swReloading = false;
+function showUpdateBar(sw) {
+  waitingSW = sw;
+  $('#updateBar').hidden = false;
+}
+$('#btnUpdateReload').onclick = () => {
+  if (!waitingSW) return location.reload();
+  $('#btnUpdateReload').disabled = true;
+  $('#btnUpdateReload').textContent = '更新中…';
+  waitingSW.postMessage({ type: 'SKIP_WAITING' });
+};
+$('#btnUpdateDismiss').onclick = () => { $('#updateBar').hidden = true; };
+
 if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloading) return;
+    swReloading = true;
+    location.reload();
+  });
   navigator.serviceWorker.register('./sw.js').then((reg) => {
+    if (reg.waiting && navigator.serviceWorker.controller) showUpdateBar(reg.waiting);
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;
       nw?.addEventListener('statechange', () => {
-        if (nw.state === 'installed' && navigator.serviceWorker.controller) toast('新版本已就绪，关闭并重新打开应用即可更新。', 6000);
+        if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdateBar(nw);
       });
     });
   }).catch((e) => console.warn('SW register failed', e));
 }
 
 syncRateButtons();
+syncFilterButton();
 renderMetrics();
 initPose();
